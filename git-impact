@@ -1,0 +1,1075 @@
+#!/usr/bin/env python3
+"""
+git-impact: Inspect dependencies and show git impact across languages.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Set
+
+
+SUPPORTED_EXTENSIONS = (
+    ".js",
+    ".ts",
+    ".jsx",
+    ".tsx",
+    ".py",
+    ".java",
+    ".c",
+    ".h",
+    ".cpp",
+    ".hpp",
+    ".cc",
+    ".go",
+    ".rb",
+    ".php",
+    ".cs",
+    ".swift",
+    ".kt",
+    ".kts",
+    ".rs",
+    ".scala",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".sql",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".ini",
+)
+IMPORT_FROM_RE = re.compile(
+    r"""^\s*import\s+(?:[\w*\s{},]*\s+from\s+)?['"]([^'"]+)['"]""",
+    re.MULTILINE,
+)
+REQUIRE_RE = re.compile(r"""require\(\s*['"]([^'"]+)['"]\s*\)""")
+PY_IMPORT_RE = re.compile(
+    r"""^\s*import\s+([a-zA-Z_][\w.]*(?:\s*,\s*[a-zA-Z_][\w.]*)*)""",
+    re.MULTILINE,
+)
+PY_FROM_RE = re.compile(
+    r"""^\s*from\s+([.\w]+)\s+import\s+([a-zA-Z0-9_,\s*]+)""",
+    re.MULTILINE,
+)
+
+GENERIC_PATTERNS = [
+    re.compile(r'^\s*#include\s*"([^"]+)"', re.MULTILINE),
+    re.compile(r'^\s*#include\s*<([^>]+)>', re.MULTILINE),
+    re.compile(r'^\s*include\s+["\']([^"\']+)["\']', re.MULTILINE),
+    re.compile(r'^\s*@import\s+["\']([^"\']+)["\']', re.MULTILINE),
+    re.compile(r'^\s*require_relative\s*\(?\s*["\']([^"\']+)["\']\s*\)?', re.MULTILINE),
+    re.compile(
+        r'^\s*(?:include|require|include_once|require_once)\s*(?:\(\s*)?["\']([^"\']+)["\']',
+        re.MULTILINE,
+    ),
+    re.compile(r'^\s*source\s+["\']([^"\']+)["\']', re.MULTILINE),
+]
+
+JS_IMPORT_FROM_LINE_RE = re.compile(
+    r"""^\s*import\s+(.+?)\s+from\s+['"]([^'"]+)['"]\s*;?\s*$""",
+    re.MULTILINE,
+)
+JS_IMPORT_SIDE_LINE_RE = re.compile(
+    r"""^\s*import\s+['"]([^'"]+)['"]\s*;?\s*$""",
+    re.MULTILINE,
+)
+JS_REQUIRE_ASSIGN_RE = re.compile(
+    r"""^\s*(?:const|let|var)\s+(.+?)\s*=\s*require\(\s*['"]([^'"]+)['"]\s*\)\s*;?\s*$""",
+    re.MULTILINE,
+)
+JS_REQUIRE_ANY_RE = re.compile(
+    r"""require\(\s*['"]([^'"]+)['"]\s*\)"""
+)
+
+JS_ENV_DOT_RE = re.compile(r"""\bprocess\.env\.([A-Za-z_][A-Za-z0-9_]*)\b""")
+JS_ENV_META_DOT_RE = re.compile(r"""\bimport\.meta\.env\.([A-Za-z_][A-Za-z0-9_]*)\b""")
+JS_ENV_BRACKET_RE = re.compile(
+    r"""(?:process\.env|import\.meta\.env)\[\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\]"""
+)
+PY_ENV_GETENV_RE = re.compile(r"""\bos\.getenv\(\s*['"]([^'"]+)['"]""")
+PY_ENV_ENVIRON_GET_RE = re.compile(r"""\bos\.environ\.get\(\s*['"]([^'"]+)['"]""")
+PY_ENV_ENVIRON_IDX_RE = re.compile(r"""\bos\.environ\[\s*['"]([^'"]+)['"]\s*\]""")
+
+SECRET_ASSIGNMENT_RE = re.compile(
+    r"""(?i)\b(api[_-]?key|secret|token|password|passwd)\b\s*[:=]\s*['"]([^'"]{8,})['"]"""
+)
+JWT_LIKE_RE = re.compile(
+    r"""\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9._-]{8,}\.[A-Za-z0-9._-]{8,}\b"""
+)
+PRIVATE_KEY_RE = re.compile(
+    r"""-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"""
+)
+
+
+class GitImpactError(Exception):
+    """Base error for git-impact failures."""
+
+
+@dataclass
+class SecretHit:
+    hit_type: str
+    confidence: str
+    excerpt: str
+
+    def to_dict(self) -> Dict[str, str]:
+        return {
+            "type": self.hit_type,
+            "confidence": self.confidence,
+            "excerpt": self.excerpt,
+        }
+
+
+@dataclass
+class DependencyRef:
+    resolved_path: Path
+    source_file: Path
+    reason: str
+    imported_symbols: List[str]
+
+
+@dataclass
+class DependencyRecord:
+    file_name: str
+    relative_path: str
+    tracked: bool
+    state: str
+    last_commit_hash: str
+    last_commit_author: str
+    last_commit_date: str
+    referenced_by: str = "-"
+    import_reason: str = "-"
+    imported_symbols: List[str] = None  # type: ignore[assignment]
+    used_symbols: List[str] = None  # type: ignore[assignment]
+    unused_symbols: List[str] = None  # type: ignore[assignment]
+    env_vars: List[str] = None  # type: ignore[assignment]
+    secret_hits: List[SecretHit] = None  # type: ignore[assignment]
+    has_secret: bool = False
+
+    def to_dict(self) -> Dict[str, object]:
+        return {
+            "file_name": self.file_name,
+            "relative_path": self.relative_path,
+            "tracked": self.tracked,
+            "state": self.state,
+            "last_commit_hash": self.last_commit_hash,
+            "last_commit_author": self.last_commit_author,
+            "last_commit_date": self.last_commit_date,
+            "context": {
+                "referenced_by": self.referenced_by,
+                "reason": self.import_reason,
+                "imported_symbols": self.imported_symbols or [],
+                "used_symbols": self.used_symbols or [],
+                "unused_symbols": self.unused_symbols or [],
+                "env_vars": self.env_vars or [],
+                "secret_hits": [hit.to_dict() for hit in (self.secret_hits or [])],
+            },
+            "insight": "has secret" if self.has_secret else "explain",
+        }
+
+
+def run_git(repo_root: Path, args: List[str]) -> subprocess.CompletedProcess:
+    """Run a git command and return completed process."""
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def get_repo_root() -> Path:
+    """Resolve current git repository root."""
+    proc = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise GitImpactError("Not inside a git repository.")
+    return Path(proc.stdout.strip()).resolve()
+
+
+def parse_js_symbols(clause: str) -> List[str]:
+    """Parse local symbol names from JS import clause."""
+    clause = clause.strip()
+    if not clause:
+        return []
+    symbols: List[str] = []
+
+    def parse_named(block: str) -> None:
+        entries = [item.strip() for item in block.split(",") if item.strip()]
+        for entry in entries:
+            if " as " in entry:
+                _, local = entry.split(" as ", 1)
+                local = local.strip()
+                if local:
+                    symbols.append(local)
+            else:
+                symbols.append(entry)
+
+    if clause.startswith("{") and clause.endswith("}"):
+        parse_named(clause[1:-1])
+    elif clause.startswith("* as "):
+        alias = clause[5:].strip()
+        if alias:
+            symbols.append(alias)
+    elif "," in clause:
+        first, rest = clause.split(",", 1)
+        if first.strip():
+            symbols.append(first.strip())
+        rest = rest.strip()
+        if rest.startswith("{") and rest.endswith("}"):
+            parse_named(rest[1:-1])
+        elif rest.startswith("* as "):
+            alias = rest[5:].strip()
+            if alias:
+                symbols.append(alias)
+    else:
+        symbols.append(clause)
+    return [sym for sym in symbols if sym and sym != "default"]
+
+
+def parse_js_require_symbols(lhs: str) -> List[str]:
+    """Parse local symbol names from require assignment left side."""
+    lhs = lhs.strip()
+    if not lhs:
+        return []
+    if lhs.startswith("{") and lhs.endswith("}"):
+        symbols: List[str] = []
+        entries = [item.strip() for item in lhs[1:-1].split(",") if item.strip()]
+        for entry in entries:
+            if ":" in entry:
+                _, local = entry.split(":", 1)
+                local = local.strip()
+                if local:
+                    symbols.append(local)
+            else:
+                symbols.append(entry)
+        return symbols
+    return [lhs]
+
+
+def parse_js_ts_dependency_refs(
+    file_content: str,
+    source_file: Path,
+    repo_root: Path,
+) -> List[DependencyRef]:
+    """Parse and resolve JS/TS dependency references."""
+    refs: List[DependencyRef] = []
+
+    for match in JS_IMPORT_FROM_LINE_RE.finditer(file_content):
+        clause = match.group(1).strip()
+        import_ref = match.group(2).strip()
+        if not import_ref.startswith(("./", "../")):
+            continue
+        resolved = resolve_generic_reference(import_ref, source_file, repo_root)
+        if resolved:
+            refs.append(
+                DependencyRef(
+                    resolved_path=resolved,
+                    source_file=source_file,
+                    reason=match.group(0).strip(),
+                    imported_symbols=parse_js_symbols(clause),
+                )
+            )
+
+    for match in JS_IMPORT_SIDE_LINE_RE.finditer(file_content):
+        import_ref = match.group(1).strip()
+        if not import_ref.startswith(("./", "../")):
+            continue
+        resolved = resolve_generic_reference(import_ref, source_file, repo_root)
+        if resolved:
+            refs.append(
+                DependencyRef(
+                    resolved_path=resolved,
+                    source_file=source_file,
+                    reason=match.group(0).strip(),
+                    imported_symbols=[],
+                )
+            )
+
+    seen_require: Set[tuple[str, str]] = set()
+    for match in JS_REQUIRE_ASSIGN_RE.finditer(file_content):
+        lhs = match.group(1).strip()
+        import_ref = match.group(2).strip()
+        if not import_ref.startswith(("./", "../")):
+            continue
+        resolved = resolve_generic_reference(import_ref, source_file, repo_root)
+        if resolved:
+            key = (str(resolved), match.group(0).strip())
+            if key not in seen_require:
+                refs.append(
+                    DependencyRef(
+                        resolved_path=resolved,
+                        source_file=source_file,
+                        reason=match.group(0).strip(),
+                        imported_symbols=parse_js_require_symbols(lhs),
+                    )
+                )
+                seen_require.add(key)
+
+    for match in JS_REQUIRE_ANY_RE.finditer(file_content):
+        import_ref = match.group(1).strip()
+        if not import_ref.startswith(("./", "../")):
+            continue
+        resolved = resolve_generic_reference(import_ref, source_file, repo_root)
+        if resolved:
+            key = (str(resolved), f"require('{import_ref}')")
+            if key not in seen_require:
+                refs.append(
+                    DependencyRef(
+                        resolved_path=resolved,
+                        source_file=source_file,
+                        reason=match.group(0).strip(),
+                        imported_symbols=[],
+                    )
+                )
+                seen_require.add(key)
+    return refs
+
+
+def _resolve_python_module(
+    module_ref: str,
+    source_file: Path,
+    repo_root: Path,
+) -> Optional[Path]:
+    """Resolve python module path to file when it exists in repo."""
+    leading_dots = len(module_ref) - len(module_ref.lstrip("."))
+    module_part = module_ref.lstrip(".")
+
+    if leading_dots:
+        base_dir = source_file.parent
+        ascend = max(leading_dots - 1, 0)
+        for _ in range(ascend):
+            base_dir = base_dir.parent
+        target = base_dir / Path(module_part.replace(".", "/")) if module_part else base_dir
+    else:
+        target = repo_root / Path(module_part.replace(".", "/"))
+
+    candidates = [
+        target.with_suffix(".py"),
+        target / "__init__.py",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
+def parse_python_imports(
+    file_content: str,
+    source_file: Path,
+    repo_root: Path,
+) -> List[DependencyRef]:
+    """
+    Parse and resolve python imports to local files.
+
+    Uses AST as primary parser for robust handling of multiline imports,
+    parenthesized imports, and aliases. Falls back to regex for invalid syntax.
+    """
+    resolved: List[DependencyRef] = []
+    seen: Set[tuple[str, str]] = set()
+
+    def record(path: Optional[Path], reason: str, symbols: List[str]) -> None:
+        if not path:
+            return
+        key = (str(path), reason)
+        if key in seen:
+            return
+        seen.add(key)
+        resolved.append(
+            DependencyRef(
+                resolved_path=path,
+                source_file=source_file,
+                reason=reason.strip() if reason else "-",
+                imported_symbols=symbols,
+            )
+        )
+
+    try:
+        tree = ast.parse(file_content)
+    except SyntaxError:
+        tree = None
+
+    if tree is not None:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    path = _resolve_python_module(alias.name, source_file, repo_root)
+                    local_name = alias.asname or alias.name.split(".", 1)[0]
+                    reason = ast.get_source_segment(file_content, node) or f"import {alias.name}"
+                    record(path, reason, [local_name])
+
+            elif isinstance(node, ast.ImportFrom):
+                leading_dots = "." * (node.level or 0)
+                module_name = node.module or ""
+                module_ref = f"{leading_dots}{module_name}"
+
+                base_path = _resolve_python_module(module_ref, source_file, repo_root)
+                local_symbols: List[str] = []
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    local_symbols.append(alias.asname or alias.name)
+                reason = ast.get_source_segment(file_content, node) or f"from {module_ref} import ..."
+                record(base_path, reason, local_symbols)
+
+                # Handle "from . import x, y" where module is empty.
+                if not module_name:
+                    for alias in node.names:
+                        if alias.name == "*":
+                            continue
+                        child_ref = f"{leading_dots}{alias.name}"
+                        child_path = _resolve_python_module(child_ref, source_file, repo_root)
+                        child_reason = ast.get_source_segment(file_content, node) or f"from {module_ref} import {alias.name}"
+                        record(child_path, child_reason, [alias.asname or alias.name])
+
+            elif isinstance(node, ast.Call):
+                module_ref: Optional[str] = None
+                if isinstance(node.func, ast.Name) and node.func.id == "__import__":
+                    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                        module_ref = node.args[0].value
+                elif isinstance(node.func, ast.Attribute) and node.func.attr == "import_module":
+                    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                        module_ref = node.args[0].value
+
+                if module_ref:
+                    path = _resolve_python_module(module_ref, source_file, repo_root)
+                    reason = ast.get_source_segment(file_content, node) or f"dynamic import {module_ref}"
+                    record(path, reason, [])
+
+        return resolved
+
+    # Fallback for files that cannot be parsed by AST.
+    for match in PY_IMPORT_RE.findall(file_content):
+        modules = [item.strip().split(" as ", 1)[0].strip() for item in match.split(",")]
+        for module in modules:
+            path = _resolve_python_module(module, source_file, repo_root)
+            record(path, f"import {module}", [module.split(".", 1)[0]])
+
+    for module_part, imported_items in PY_FROM_RE.findall(file_content):
+        base_path = _resolve_python_module(module_part, source_file, repo_root)
+        names = [item.strip().split(" as ", 1)[0].strip() for item in imported_items.split(",")]
+        local_symbols = [name for name in names if name and name != "*"]
+        record(base_path, f"from {module_part} import {imported_items}", local_symbols)
+
+        if module_part.strip(".") == "":
+            for name in names:
+                if name == "*" or not name:
+                    continue
+                module_name = f"{module_part}{name}"
+                child_path = _resolve_python_module(module_name, source_file, repo_root)
+                record(child_path, f"from {module_part} import {name}", [name])
+
+    return resolved
+
+
+def parse_generic_dependency_strings(file_content: str) -> List[str]:
+    """Parse path-like dependency references for non JS/Python languages."""
+    refs: List[str] = []
+    for pattern in GENERIC_PATTERNS:
+        refs.extend(pattern.findall(file_content))
+    return refs
+
+
+def build_resolve_candidates(base: Path, source_extension: str) -> List[Path]:
+    """Build candidate files for extensionless dependency paths."""
+    candidates: List[Path] = []
+    if base.suffix:
+        return [base]
+
+    candidates.append(base)
+    if source_extension:
+        candidates.append(base.with_suffix(source_extension))
+    for ext in SUPPORTED_EXTENSIONS:
+        candidates.append(base.with_suffix(ext))
+
+    # Common index-style fallbacks for JS/TS ecosystems.
+    candidates.extend(
+        [
+            base / "index.js",
+            base / "index.ts",
+            base / "index.jsx",
+            base / "index.tsx",
+        ]
+    )
+    return candidates
+
+
+def resolve_generic_reference(import_ref: str, source_file: Path, repo_root: Path) -> Optional[Path]:
+    """Resolve generic file references for multiple languages."""
+    import_ref = import_ref.strip()
+    if not import_ref or import_ref.startswith(("http://", "https://")):
+        return None
+
+    source_extension = source_file.suffix
+    bases: List[Path] = []
+    if import_ref.startswith(("./", "../")):
+        bases.append((source_file.parent / import_ref).resolve())
+    elif import_ref.startswith("/"):
+        bases.append((repo_root / import_ref.lstrip("/")).resolve())
+    else:
+        # For include-like references (e.g., "utils/helpers.h"), try local file first,
+        # then repo-relative fallback for monorepo/project includes.
+        bases.append((source_file.parent / import_ref).resolve())
+        bases.append((repo_root / import_ref).resolve())
+
+    seen_candidates: Set[Path] = set()
+    for base in bases:
+        for candidate in build_resolve_candidates(base, source_extension):
+            candidate = candidate.resolve()
+            if candidate in seen_candidates:
+                continue
+            seen_candidates.add(candidate)
+            if candidate.is_file():
+                try:
+                    candidate.relative_to(repo_root)
+                except ValueError:
+                    continue
+                return candidate
+    return None
+
+
+def parse_dependencies(
+    file_content: str,
+    source_file: Path,
+    repo_root: Path,
+) -> List[DependencyRef]:
+    """Parse and resolve dependencies for supported languages."""
+    suffix = source_file.suffix.lower()
+    if suffix in {".js", ".ts", ".jsx", ".tsx"}:
+        return parse_js_ts_dependency_refs(file_content, source_file, repo_root)
+    if suffix == ".py":
+        return parse_python_imports(file_content, source_file, repo_root)
+
+    refs: List[DependencyRef] = []
+    for ref in parse_generic_dependency_strings(file_content):
+        resolved = resolve_generic_reference(ref, source_file, repo_root)
+        if not resolved:
+            continue
+        refs.append(
+            DependencyRef(
+                resolved_path=resolved,
+                source_file=source_file,
+                reason=f"reference '{ref}'",
+                imported_symbols=[],
+            )
+        )
+    return refs
+
+
+def read_file(path: Path) -> str:
+    """Read text content from file with graceful fallback."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return path.read_text(encoding="utf-8", errors="ignore")
+
+
+def detect_used_symbols(content: str, suffix: str, symbols: List[str]) -> List[str]:
+    """Detect which imported symbols are used in source content."""
+    candidates = [sym for sym in symbols if sym and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", sym)]
+    if not candidates:
+        return []
+
+    used: Set[str] = set()
+    if suffix in {".py"}:
+        try:
+            tree = ast.parse(content)
+            loaded_names = {
+                node.id for node in ast.walk(tree)
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+            }
+            for sym in candidates:
+                if sym in loaded_names:
+                    used.add(sym)
+        except SyntaxError:
+            pass
+        if used:
+            return sorted(used)
+
+    sanitized = JS_IMPORT_FROM_LINE_RE.sub("", content)
+    sanitized = JS_IMPORT_SIDE_LINE_RE.sub("", sanitized)
+    sanitized = JS_REQUIRE_ASSIGN_RE.sub("", sanitized)
+
+    for sym in candidates:
+        if re.search(rf"\b{re.escape(sym)}\b", sanitized):
+            used.add(sym)
+    return sorted(used)
+
+
+def detect_env_vars(content: str, suffix: str) -> List[str]:
+    """Extract environment variable names from known patterns."""
+    env_vars: Set[str] = set()
+    if suffix in {".js", ".ts", ".jsx", ".tsx"}:
+        env_vars.update(JS_ENV_DOT_RE.findall(content))
+        env_vars.update(JS_ENV_META_DOT_RE.findall(content))
+        env_vars.update(JS_ENV_BRACKET_RE.findall(content))
+    elif suffix == ".py":
+        env_vars.update(PY_ENV_GETENV_RE.findall(content))
+        env_vars.update(PY_ENV_ENVIRON_GET_RE.findall(content))
+        env_vars.update(PY_ENV_ENVIRON_IDX_RE.findall(content))
+    return sorted(env_vars)
+
+
+def mask_value(value: str) -> str:
+    """Mask potentially sensitive value for safe output."""
+    if len(value) <= 6:
+        return "***"
+    return f"{value[:3]}***{value[-2:]}"
+
+
+def detect_secret_hits(content: str, max_findings: int) -> List[SecretHit]:
+    """Detect likely hardcoded secrets with conservative masking."""
+    hits: List[SecretHit] = []
+    for match in SECRET_ASSIGNMENT_RE.finditer(content):
+        kind = match.group(1)
+        value = match.group(2)
+        confidence = "high" if kind.lower() in {"apikey", "api_key", "secret", "token", "password", "passwd"} else "medium"
+        hits.append(
+            SecretHit(
+                hit_type=f"hardcoded_{kind.lower()}",
+                confidence=confidence,
+                excerpt=mask_value(value),
+            )
+        )
+        if len(hits) >= max_findings:
+            return hits
+
+    for match in JWT_LIKE_RE.finditer(content):
+        hits.append(
+            SecretHit(
+                hit_type="jwt_like_token",
+                confidence="high",
+                excerpt=mask_value(match.group(0)),
+            )
+        )
+        if len(hits) >= max_findings:
+            return hits
+
+    if PRIVATE_KEY_RE.search(content) and len(hits) < max_findings:
+        hits.append(
+            SecretHit(
+                hit_type="private_key_marker",
+                confidence="high",
+                excerpt="-----BEGIN ... PRIVATE KEY-----",
+            )
+        )
+    return hits
+
+
+def collect_dependencies(
+    entry_file: Path,
+    repo_root: Path,
+    recursive: bool,
+    include_explain: bool,
+) -> tuple[List[Path], Dict[Path, Dict[str, object]]]:
+    """Collect direct or recursive dependencies and context metadata."""
+    discovered: List[Path] = []
+    seen: Set[Path] = set()
+    queue: List[Path] = [entry_file]
+    queued: Set[Path] = {entry_file}
+    processed: Set[Path] = set()
+    metadata: Dict[Path, Dict[str, object]] = {}
+
+    while queue:
+        current = queue.pop(0)
+        processed.add(current)
+        content = read_file(current)
+        dependency_refs = parse_dependencies(content, current, repo_root)
+
+        for dep_ref in dependency_refs:
+            resolved = dep_ref.resolved_path
+            resolved = resolved.resolve()
+            imported_symbols = dep_ref.imported_symbols
+            used_symbols = detect_used_symbols(content, current.suffix.lower(), imported_symbols)
+            if resolved not in seen:
+                discovered.append(resolved)
+                seen.add(resolved)
+            rel_source = str(current.relative_to(repo_root))
+            dep_meta = metadata.setdefault(
+                resolved,
+                {
+                    "referenced_by": rel_source,
+                    "import_reason": dep_ref.reason,
+                    "imported_symbols": set(),
+                    "used_symbols": set(),
+                },
+            )
+            if include_explain:
+                dep_meta["imported_symbols"].update(imported_symbols)
+                dep_meta["used_symbols"].update(used_symbols)
+            if recursive and resolved not in processed and resolved not in queued:
+                queue.append(resolved)
+                queued.add(resolved)
+
+    return discovered, metadata
+
+
+def is_tracked(repo_root: Path, relative_path: str) -> bool:
+    """Return True when file is tracked by git."""
+    proc = run_git(repo_root, ["ls-files", "--error-unmatch", relative_path])
+    return proc.returncode == 0
+
+
+def get_file_state(repo_root: Path, relative_path: str, tracked: bool) -> str:
+    """Return Clean / Modified / Untracked state for a file."""
+    if not tracked:
+        return "Untracked"
+    proc = run_git(repo_root, ["status", "--short", relative_path])
+    if proc.returncode != 0:
+        return "Modified"
+    return "Clean" if not proc.stdout.strip() else "Modified"
+
+
+def get_last_commit(repo_root: Path, relative_path: str, tracked: bool) -> List[str]:
+    """Return [hash, author, date] from most recent commit for a file."""
+    if not tracked:
+        return ["-", "-", "-"]
+    proc = run_git(repo_root, ["log", "-1", '--format=%h|%an|%ar', "--", relative_path])
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return ["-", "-", "-"]
+    parts = proc.stdout.strip().split("|", 2)
+    if len(parts) != 3:
+        return ["-", "-", "-"]
+    return parts
+
+
+def build_record(
+    repo_root: Path,
+    file_path: Path,
+    context: Optional[Dict[str, object]],
+    include_explain: bool,
+    include_security: bool,
+    max_findings: int,
+) -> DependencyRecord:
+    """Create a dependency record with git metadata."""
+    relative_path = str(file_path.resolve().relative_to(repo_root))
+    tracked = is_tracked(repo_root, relative_path)
+    state = get_file_state(repo_root, relative_path, tracked)
+    last_hash, last_author, last_date = get_last_commit(repo_root, relative_path, tracked)
+    imported_symbols = sorted(context.get("imported_symbols", set())) if context else []
+    used_symbols = sorted(context.get("used_symbols", set())) if context else []
+    used_set = set(used_symbols)
+    unused_symbols = [sym for sym in imported_symbols if sym not in used_set]
+    env_vars: List[str] = []
+    secret_hits: List[SecretHit] = []
+    has_secret = False
+
+    content = read_file(file_path)
+    detected_hits = detect_secret_hits(content, max_findings if include_security else 1)
+    has_secret = any(hit.confidence in {"high", "medium"} for hit in detected_hits)
+    if include_security:
+        env_vars = detect_env_vars(content, file_path.suffix.lower())
+        secret_hits = detected_hits
+
+    return DependencyRecord(
+        file_name=file_path.name,
+        relative_path=relative_path,
+        tracked=tracked,
+        state=state,
+        last_commit_hash=last_hash,
+        last_commit_author=last_author,
+        last_commit_date=last_date,
+        referenced_by=str(context.get("referenced_by", "-")) if context else "-",
+        import_reason=str(context.get("import_reason", "-")) if context else "-",
+        imported_symbols=imported_symbols if include_explain else [],
+        used_symbols=used_symbols if include_explain else [],
+        unused_symbols=unused_symbols if include_explain else [],
+        env_vars=env_vars if include_security else [],
+        secret_hits=secret_hits if include_security else [],
+        has_secret=has_secret,
+    )
+
+
+def colorize_state(state: str, text: str) -> str:
+    """Colorize state text for terminal output."""
+    reset = "\033[0m"
+    colors = {
+        "Clean": "\033[32m",      # green
+        "Modified": "\033[33m",   # yellow
+        "Untracked": "\033[31m",  # red
+    }
+    return f"{colors.get(state, '')}{text}{reset}" if state in colors else text
+
+
+def format_table(records: List[DependencyRecord], use_color: bool) -> str:
+    """Format dependency records as an aligned table."""
+    headers = ["File", "State", "Tracked", "Commit", "Author", "Date", "Insight"]
+    rows: List[List[str]] = []
+    for record in records:
+        tracked_text = "Tracked" if record.tracked else "Untracked"
+        state_text = colorize_state(record.state, record.state) if use_color else record.state
+        rows.append(
+            [
+                record.file_name,
+                state_text,
+                tracked_text,
+                record.last_commit_hash,
+                record.last_commit_author,
+                record.last_commit_date,
+                "has secret" if record.has_secret else "explain",
+            ]
+        )
+
+    plain_rows = []
+    for record in records:
+        plain_rows.append(
+            [
+                record.file_name,
+                record.state,
+                "Tracked" if record.tracked else "Untracked",
+                record.last_commit_hash,
+                record.last_commit_author,
+                record.last_commit_date,
+                "has secret" if record.has_secret else "explain",
+            ]
+        )
+
+    widths = [len(h) for h in headers]
+    for row in plain_rows:
+        for idx, cell in enumerate(row):
+            widths[idx] = max(widths[idx], len(cell))
+
+    lines = []
+    header_line = "  ".join(headers[idx].ljust(widths[idx]) for idx in range(len(headers)))
+    separator = "  ".join("-" * widths[idx] for idx in range(len(headers)))
+    lines.append(header_line)
+    lines.append(separator)
+
+    for idx, row in enumerate(rows):
+        line = "  ".join(row[col].ljust(widths[col]) for col in range(len(headers)))
+        lines.append(line)
+
+    return "\n".join(lines)
+
+
+def format_context(records: List[DependencyRecord], explain: bool, security: bool) -> str:
+    """Format additional dependency context blocks."""
+    if not explain and not security:
+        return ""
+
+    lines: List[str] = []
+    lines.append("")
+    lines.append("Dependency Context:")
+    for record in records:
+        lines.append(f"- {record.relative_path}")
+        if explain:
+            lines.append(f"  referenced_by: {record.referenced_by}")
+            lines.append(f"  reason: {record.import_reason}")
+            lines.append(
+                f"  symbols: imported={record.imported_symbols or []}, "
+                f"used={record.used_symbols or []}, unused={record.unused_symbols or []}"
+            )
+        if security:
+            lines.append(f"  env_vars: {record.env_vars or []}")
+            if record.secret_hits:
+                lines.append(
+                    "  secret_hits: "
+                    + ", ".join(
+                        f"{hit.hit_type}({hit.confidence})[{hit.excerpt}]"
+                        for hit in record.secret_hits
+                    )
+                )
+            else:
+                lines.append("  secret_hits: []")
+    return "\n".join(lines)
+
+
+def resolve_entry_file(repo_root: Path, input_value: str) -> Path:
+    """Resolve and validate the input file path."""
+    raw = Path(input_value)
+    candidates: List[Path] = []
+
+    if raw.is_absolute():
+        candidates.append(raw.resolve())
+    else:
+        # 1) Standard shell-relative path from current directory.
+        candidates.append((Path.cwd() / raw).resolve())
+        # 2) Repo-root-relative path.
+        candidates.append((repo_root / raw).resolve())
+        # 3) Repo-parent-relative path (useful when input includes repo folder name).
+        candidates.append((repo_root.parent / raw).resolve())
+
+        raw_str = str(raw).lstrip("./")
+        repo_prefix = f"{repo_root.name}/"
+        # 4) If user passes "repo-name/path/to/file" while already inside repo.
+        if raw_str.startswith(repo_prefix):
+            stripped = raw_str[len(repo_prefix):]
+            candidates.append((repo_root / stripped).resolve())
+
+    seen: Set[Path] = set()
+    for resolved in candidates:
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if not resolved.exists() or not resolved.is_file():
+            continue
+        try:
+            resolved.relative_to(repo_root)
+            return resolved
+        except ValueError:
+            continue
+
+    raise GitImpactError(
+        f"Input file does not exist inside repository: {input_value}"
+    )
+
+
+def build_output(
+    repo_root: Path,
+    entry_file: Path,
+    dependencies: List[Path],
+    records: List[DependencyRecord],
+    recursive: bool,
+) -> Dict[str, object]:
+    """Build JSON serializable output."""
+    dependencies_in_repo: List[str] = []
+    for dep in dependencies:
+        try:
+            dependencies_in_repo.append(str(dep.relative_to(repo_root)))
+        except ValueError:
+            continue
+
+    return {
+        "file": str(entry_file.relative_to(repo_root)),
+        "recursive": recursive,
+        "dependencies_found": dependencies_in_repo,
+        "git_impact_report": [record.to_dict() for record in records],
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="git impact",
+        description="Show dependency + git impact report for a source file.",
+    )
+    parser.add_argument("file", nargs="?", help="Input source file")
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output machine-readable JSON",
+    )
+    parser.add_argument(
+        "--recursive",
+        action="store_true",
+        help="Recursively inspect nested dependencies",
+    )
+    parser.add_argument(
+        "--explain",
+        action="store_true",
+        help="Show import reasons and symbol usage context",
+    )
+    parser.add_argument(
+        "--security",
+        action="store_true",
+        help="Scan dependencies for env variable use and secret indicators",
+    )
+    parser.add_argument(
+        "--strict-secrets",
+        action="store_true",
+        help="Exit non-zero when high-confidence secret indicators are found",
+    )
+    parser.add_argument(
+        "--max-findings",
+        type=int,
+        default=20,
+        help="Maximum number of secret findings per file (default: 20)",
+    )
+    args = parser.parse_args()
+
+    if not args.file:
+        parser.print_help()
+        return 1
+    if args.max_findings < 1:
+        print("Error: --max-findings must be >= 1", file=sys.stderr)
+        return 2
+
+    try:
+        repo_root = get_repo_root()
+        entry_file = resolve_entry_file(repo_root, args.file)
+        dependencies, metadata = collect_dependencies(
+            entry_file,
+            repo_root,
+            args.recursive,
+            args.explain,
+        )
+        records: List[DependencyRecord] = []
+
+        for dep in dependencies:
+            try:
+                dep.relative_to(repo_root)
+            except ValueError:
+                continue
+            records.append(
+                build_record(
+                    repo_root,
+                    dep,
+                    metadata.get(dep),
+                    args.explain,
+                    args.security,
+                    args.max_findings,
+                )
+            )
+
+        high_confidence_secret_found = any(
+            any(hit.confidence == "high" for hit in (record.secret_hits or []))
+            for record in records
+        )
+
+        if args.json:
+            payload = build_output(repo_root, entry_file, dependencies, records, args.recursive)
+            print(json.dumps(payload, indent=2))
+            if args.strict_secrets and high_confidence_secret_found:
+                return 4
+            return 0
+
+        entry_relative = entry_file.relative_to(repo_root)
+        print(f"File: {entry_relative}")
+        print()
+        print("Dependencies found:")
+        if dependencies:
+            for dep in dependencies:
+                try:
+                    dep_relative = dep.relative_to(repo_root)
+                except ValueError:
+                    continue
+                print(f"- ./{dep_relative}")
+        else:
+            print("- (none)")
+
+        print()
+        print("Git Impact Report:")
+        if records:
+            print(format_table(records, use_color=True))
+            extra_context = format_context(records, args.explain, args.security)
+            if extra_context:
+                print(extra_context)
+        else:
+            print("(no local dependencies resolved)")
+        if args.strict_secrets and high_confidence_secret_found:
+            print("Strict secrets mode: high-confidence secret indicators detected.", file=sys.stderr)
+            return 4
+        return 0
+
+    except GitImpactError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # pragma: no cover
+        print(f"Unexpected error: {exc}", file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())
